@@ -62,7 +62,6 @@ from threading import Thread
 import zipfile
 import shutil
 import hashlib
-import requests
 import builtins
 
 import dhelpers as dh
@@ -89,10 +88,14 @@ builtins.print = mprint
 try:
     import gi
 
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk
+    try:
+        gi.require_version("Gtk", "3.0")
+    except ValueError:  # Inkscape 1.5 has GTK 4 only
+        gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk, GLib
 
     guitype = "gtk"
+    GTK4 = Gtk.get_major_version() == 4
 except:
     try:
         import tkinter as tk
@@ -214,26 +217,74 @@ truepath_lock = threading.Lock();
 app = None
 app_lock = threading.Lock();
 app_started = None  # when the server was launched
-def Make_Flask_App():
+def Make_App():
     warnings.simplefilter("ignore", DeprecationWarning)
     # prevent warning that process is open
-    from flask import Flask, request, url_for, jsonify, send_from_directory, render_template, abort
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+    import json, mimetypes
+
+    class Handler(BaseHTTPRequestHandler):
+        """Answers the gallery page's requests with the functions routed below"""
+        # HTTP/1.1 enables keep-alive; HTTP/1.0 closes the socket after every
+        # response, so each thumbnail request pays a fresh TCP handshake.
+        protocol_version = "HTTP/1.1"
+        routes = dict()
+
+        @classmethod
+        def route(cls, path):
+            def register(func):
+                cls.routes[path] = func
+                return func
+            return register
+
+        def do_GET(self):
+            url = parse.urlsplit(self.path)
+            path = parse.unquote(url.path)
+            args = {k: v[0] for k, v in parse.parse_qs(url.query).items()}
+            if path.startswith("/images/"):
+                args["folder"], _, args["path"] = path[len("/images/"):].partition("/")
+                path = "/images/"
+            out = self.routes[path](**args) if path in self.routes else None
+            if out is None:
+                self.send_error(404)
+                return
+            headers = {"Content-Type": "text/html; charset=utf-8"}
+            if isinstance(out, dict):
+                out = json.dumps(out)
+                headers["Content-Type"] = "application/json"
+            elif isinstance(out, pathlib.Path):  # a file to send
+                headers["Content-Type"] = mimetypes.guess_type(out.name)[0] or "application/octet-stream"
+                headers["Cache-Control"] = "public, max-age=43200"
+                out = out.read_bytes()
+            if isinstance(out, str):
+                out = out.encode("utf-8")
+            headers["Content-Length"] = str(len(out))
+            self.send_response(200)
+            for key, val in headers.items():
+                self.send_header(key, val)
+            self.end_headers()
+            self.wfile.write(out)
 
     global app, app_started
-    app = Flask(__name__, template_folder='.')
+    app = ThreadingHTTPServer(("127.0.0.1", int(PORTNUMBER)), Handler, bind_and_activate=False)
 
-    @app.route("/images/<folder>/<path:path>")
+    @Handler.route("/images/")
     def send_image(folder, path):
         with truepath_lock:
             tp = truepath.get(folder)
-        if tp is None:
-            abort(404)  # Sends a 404 response
-        return send_from_directory(os.path.abspath(tp), path)
+        # Only files directly inside a served folder
+        if tp is None or os.path.basename(path) != path or not os.path.isfile(os.path.join(tp, path)):
+            return None  # Sends a 404 response
+        return pathlib.Path(os.path.abspath(tp), path)
 
-    @app.route("/")
+    @Handler.route("/")
     def index():
-        # Render the gallery page (without data, which will be fetched via AJAX)
-        return render_template("gallery_viewer_template.html", image_width=IMAGE_WIDTH, image_height=IMAGE_HEIGHT, port=PORTNUMBER)
+        # The gallery page (without data, which will be fetched via AJAX)
+        with open(os.path.join(current_script_directory, "gallery_viewer_template.html"), encoding="utf-8") as f:
+            page = f.read()
+        for key, val in [("image_width", IMAGE_WIDTH), ("image_height", IMAGE_HEIGHT), ("port | tojson", json.dumps(PORTNUMBER))]:
+            page = page.replace("{{ " + key + " }}", str(val))
+        return page
 
 
     def get_folder_key(folder):
@@ -253,9 +304,9 @@ def Make_Flask_App():
     @lru_cache(maxsize=None)
     def cached_url(path):
         folder, filename = os.path.split(path)
-        return url_for("send_image", path=filename, folder=get_folder_key(folder))
+        return "/images/{}/{}".format(get_folder_key(folder), parse.quote(filename))
 
-    @app.route("/gallery_data")
+    @Handler.route("/gallery_data")
     def gallery_data():
         # Collect the gallery data to be sent dynamically
         gallery_data = []
@@ -307,21 +358,12 @@ def Make_Flask_App():
     
         # Return gallery data as JSON
         print(f'Done jsonifying in {time.time()-tic}')
-        return jsonify(gallery_data=gallery_data)
+        return dict(gallery_data=gallery_data)
 
 
 
-    @app.route("/stop")
-    def stop():
-        func = request.environ.get("werkzeug.server.shutdown")
-        if func is None:
-            raise RuntimeError("Not running with the Werkzeug Server")
-        func()
-        return "Server shutting down..."
-
-    @app.route("/process", methods=["GET"])
-    def process():
-        param = request.args.get("param")
+    @Handler.route("/process")
+    def process(param=None):
         svg_file = file_uri_to_path(param)
         if svg_file is not None:
             print("Opening " + str(svg_file))
@@ -416,9 +458,8 @@ def Make_Flask_App():
 
         return f"The parameter received is: {param}"
     
-    @app.route("/open_default", methods=["GET"])
-    def open_default():
-        param = request.args.get("param")
+    @Handler.route("/open_default")
+    def open_default(param=None):
         the_file = file_uri_to_path(param)
         if the_file is not None:
             print("Opening in default app: " + str(the_file))
@@ -426,41 +467,37 @@ def Make_Flask_App():
             open_in_default_app(str(the_file))
         return f"The parameter received is: {param}"
 
-    @app.route("/show_file", methods=["GET"])
-    def show_file():
-        param = request.args.get("param")
+    @Handler.route("/show_file")
+    def show_file(param=None):
         svg_file = file_uri_to_path(param)
         if svg_file is not None:
             print("Showing in file browser: " + str(svg_file))
             show_in_file_browser(str(svg_file))
         return f"The parameter received is: {param}"
 
-    @app.route("/check_for_refresh")
+    @Handler.route("/check_for_refresh")
     def check_for_refresh():
         global refreshapp, lastupdate, openedgallery
         openedgallery = True
         if refreshapp:
             refreshapp = False
             lastupdate = time.time()
-        return jsonify(lastupdate=lastupdate)
+        return dict(lastupdate=lastupdate)
 
-    def run_flask():
-        # HTTP/1.1 enables keep-alive; the dev server otherwise answers HTTP/1.0
-        # and closes the socket after every response, so each thumbnail request
-        # pays a fresh TCP handshake.
-        from werkzeug.serving import WSGIRequestHandler
-        WSGIRequestHandler.protocol_version = "HTTP/1.1"
-        app.run(port=PORTNUMBER)
+    def serve():
+        app.server_bind()
+        app.server_activate()
+        app.serve_forever()
 
-    thread = Thread(target=run_flask)
-    thread.start()
+    app.thread = Thread(target=serve)
+    app.thread.start()
     app_started = time.monotonic()
 
 def start_server():
-    """Builds the Flask app and starts serving, once; safe to call from any thread"""
+    """Builds the app and starts serving, once; safe to call from any thread"""
     with app_lock:
         if app is None:
-            Make_Flask_App()
+            Make_App()
 
 temp_dir, temp_head = dh.shared_temp("gv")
 temp_base = os.path.join(temp_dir,temp_head)
@@ -1238,9 +1275,8 @@ def process_selection(file, opened=True):
     fp.start()
 
 def quitnow():
-    requests.get(
-        "http://localhost:{}/stop".format(str(PORTNUMBER))
-    )  # kill Flask app
+    if app is not None and app.thread.is_alive():
+        app.shutdown()  # stop serving
 
 
     # remove temp files
@@ -1282,17 +1318,14 @@ def quitnow():
     os.kill(pid, signal.SIGINT)  # or signal.SIGTERM
 
 if guitype == "gtk":
-    import gi
-
-    gi.require_version("Gtk", "3.0")
-
     class GalleryViewerServer(Gtk.Window):
         def __init__(self):
             Gtk.Window.__init__(self, title="Gallery Viewer")
             self.set_default_size(
                 400, -1
             )  # set width to 400 pixels, height can be automatic
-            self.set_position(Gtk.WindowPosition.CENTER)
+            if not GTK4:
+                self.set_position(Gtk.WindowPosition.CENTER)
 
             self.containing_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             self.containing_box.set_valign(Gtk.Align.CENTER)
@@ -1325,9 +1358,19 @@ if guitype == "gtk":
             )
             self.scrolled_window_files.set_size_request(600, 200)
             self.scrolled_window_files.set_vexpand(True)
-            self.scrolled_window_files.add(self.treeview)
+            if GTK4:
+                self.scrolled_window_files.set_child(self.treeview)
+            else:
+                self.scrolled_window_files.add(self.treeview)
 
             self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            if GTK4:
+                for wdg in [self.scrolled_window_files, self.file_button,
+                            self.folder_button, self.clear_button,
+                            self.gallery_button, self.exit_button]:
+                    self.box.append(wdg)
+                self.set_child(self.box)
+                return
             # self.box.pack_start(self.containing_box, True, True, 0)
             self.box.pack_start(self.scrolled_window_files, True, True, 0)
             self.box.pack_start(self.file_button, False, False, 0)
@@ -1350,7 +1393,30 @@ if guitype == "gtk":
             )
 
         def on_button_clicked(self, widget):
-            self.destroy()
+            self.close()
+
+        def run_chooser(self, native):
+            """Shows a file chooser and returns the chosen paths"""
+            if not GTK4:
+                if native.run() == Gtk.ResponseType.ACCEPT:
+                    return native.get_filenames()
+                return []
+            # GTK 4 has no run(), so wait for the response in a loop of our own
+            chosen = []
+            loop = GLib.MainLoop()
+
+            def responded(_, response):
+                if response == Gtk.ResponseType.ACCEPT:
+                    files = native.get_files()
+                    for ii in range(files.get_n_items()):
+                        chosen.append(files.get_item(ii).get_path())
+                loop.quit()
+
+            native.set_modal(True)
+            native.connect("response", responded)
+            native.show()
+            loop.run()
+            return chosen
 
         def on_file_button_clicked(self, widget):
             native = Gtk.FileChooserNative.new(
@@ -1364,9 +1430,8 @@ if guitype == "gtk":
             filter_ppt.add_pattern("*.pptm")
             filter_ppt.add_pattern("*.one")
             native.add_filter(filter_ppt)
-            response = native.run()
-            if response == Gtk.ResponseType.ACCEPT:
-                selected_files = native.get_filenames()
+            selected_files = self.run_chooser(native)
+            if selected_files:
                 for selected_file in selected_files:
                     file_name = os.path.basename(selected_file)
                     file_dir = os.path.dirname(selected_file)
@@ -1383,9 +1448,8 @@ if guitype == "gtk":
                 None,
             )
             native.set_select_multiple(True)
-            response = native.run()
-            if response == Gtk.ResponseType.ACCEPT:
-                selected_files = native.get_filenames()
+            selected_files = self.run_chooser(native)
+            if selected_files:
                 for selected_file in selected_files:
                     file_name = os.path.basename(selected_file)
                     file_dir = os.path.dirname(selected_file)
@@ -1413,20 +1477,24 @@ if guitype == "gtk":
             trigger_refresh()  # so the gallery page drops the cleared groups
 
     win = GalleryViewerServer()
-    win.set_keep_above(True)
+    mainloop = GLib.MainLoop()  # GTK 4 has no Gtk.main
 
     # win.connect("destroy", quitnow)
     def quit_and_close(self):
-        Gtk.main_quit()
+        mainloop.quit()
         quitnow()
 
-    win.connect("destroy", quit_and_close)
-    win.show_all()
-    win.set_keep_above(False)
-    from gi.repository import GLib
+    # GTK 4 does not emit destroy while the window is still referenced
+    win.connect("close-request" if GTK4 else "destroy", quit_and_close)
+    if GTK4:
+        win.present()
+    else:
+        win.set_keep_above(True)
+        win.show_all()
+        win.set_keep_above(False)
     GLib.idle_add(signal_gui_ready)  # closes the launcher's loading window
     Thread(target=start_server).start()  # so the gallery opens at once when something is added
-    Gtk.main()
+    mainloop.run()
 elif guitype == "tkinter":
     root = tk.Tk()
     root.title("Gallery Viewer")
