@@ -1325,6 +1325,11 @@ elif guitype=='gtk4.0':
             if not self._win:
                 self.make_win()
                 GLib.idle_add(signal_gui_ready)  # closes the launcher's loading window
+                # Windows' own title bar, as with GTK 3. GTK reads the variable when
+                # the window is first shown; it is removed so nothing inherits it.
+                os.environ["GTK_CSD"] = "0"
+                self._win.present()
+                del os.environ["GTK_CSD"]
             self._win.present()
             
         def make_win(self):
@@ -1365,7 +1370,7 @@ elif guitype=='gtk4.0':
             self.selected_file_label.set_hexpand(True)
             self.selected_file_label.set_vexpand(True)  # so it can grow inside the scroller
             self.message_scrolled_window = Gtk.ScrolledWindow()
-            self.message_scrolled_window.set_min_content_height(150)
+            self.message_scrolled_window.set_size_request(WINDOW_WIDTH-2*MARGIN, 150)
             self.message_scrolled_window.set_hexpand(True)
             self.message_scrolled_window.set_vexpand(True)
             self.message_scrolled_window.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
@@ -1397,15 +1402,15 @@ elif guitype=='gtk4.0':
             self.filelogstore = Gio.ListStore(item_type=LogEntry)
             selection = Gtk.SingleSelection(model=self.filelogstore)
             self.treeview = Gtk.ColumnView(model=selection)
-            fn_col = _text_col("Filename", lambda it: it.filename, wrap=False)
+            fn_col = _text_col("Filename", lambda it: it.filename, wrap=False,
+                               fixed_width=(WINDOW_WIDTH-2*MARGIN)*0.49)
             msg_col = _text_col("Message",  lambda it: it.message,  wrap=True)
             self.treeview.append_column(fn_col)
             self.treeview.append_column(msg_col)
-            fn_col.set_expand(True)
             msg_col.set_expand(True)
             self.file_log_scrolled_window = Gtk.ScrolledWindow()
             self.file_log_scrolled_window.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-            self.file_log_scrolled_window.set_min_content_height(350)
+            self.file_log_scrolled_window.set_size_request(WINDOW_WIDTH-2*MARGIN, 350)
             self.file_log_scrolled_window.set_hexpand(True); self.file_log_scrolled_window.set_vexpand(True)
             self.file_log_scrolled_window.set_child(self.treeview)
             self.maxlsrows = 100
@@ -1424,9 +1429,10 @@ elif guitype=='gtk4.0':
             
             # Watch/write directories, in a grid so the chain-link button
             # can sit between their labels and span both rows
-            dir_grid = Gtk.Grid(column_spacing=0, row_spacing=10)
-            watch_file_chooser_label = Gtk.Label(label="Watch directory", xalign=10)
+            dir_grid = Gtk.Grid(column_spacing=6, row_spacing=10)
+            watch_file_chooser_label = Gtk.Label(label="Watch directory", xalign=0.5)
             watch_file_chooser_label.set_width_chars(LABEL_WIDTH)
+            watch_file_chooser_label.set_margin_end(4)
             self.watch_dir_button = Gtk.Button()
             self.watch_dir_button.set_hexpand(True)
             self.watch_dir_button.set_halign(Gtk.Align.FILL)
@@ -1459,8 +1465,9 @@ elif guitype=='gtk4.0':
             dir_grid.attach(watch_row_box, 1, 0, 1, 1)
 
             # Write directory
-            write_file_chooser_label = Gtk.Label(label="Write directory", xalign=10.0)
+            write_file_chooser_label = Gtk.Label(label="Write directory", xalign=0.5)
             write_file_chooser_label.set_width_chars(LABEL_WIDTH)
+            write_file_chooser_label.set_margin_end(4)
             self.write_dir_button = Gtk.Button()               # no 'label=' here
             self.write_dir_button.set_hexpand(True)
             self.write_dir_button.set_halign(Gtk.Align.FILL)
@@ -1495,8 +1502,7 @@ elif guitype=='gtk4.0':
             self.link_dirs_button.set_active(dirs_initially_linked())
             self.link_dirs_button.connect("toggled", self.link_dirs_toggled)
             self.link_dirs_button.add_css_class("link-button")
-            self.link_dirs_button.set_margin_start(4)
-            self.link_dirs_button.set_margin_end(4)
+            self.link_dirs_button.set_margin_end(6)
             dir_grid.attach(self.link_dirs_button, 2, 0, 1, 2)
             tab1_box.append(dir_grid)
             
@@ -1689,7 +1695,11 @@ elif guitype=='gtk4.0':
             css = Gtk.CssProvider()
             css.load_from_data(b".label-bold { font-weight: bold; } "
                                b".link-button { padding: 3px; min-width: 0px; min-height: 0px; } "
-                               b".path-button { min-width: 0px; }")
+                               b".path-button { min-width: 0px; } "
+                               # GTK 3's sizes for list rows, check buttons and spin buttons
+                               b"columnview > listview > row > cell { padding: 3px 6px 3px 4px; } "
+                               b"checkbutton { padding-top: 2px; padding-bottom: 2px; } "
+                               b"spinbutton > text { min-width: 30px; padding-left: 8px; padding-right: 8px; }")
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
@@ -1698,6 +1708,12 @@ elif guitype=='gtk4.0':
                 lbl = Gtk.Label(label=text, xalign=0.0)
                 lbl.add_css_class("label-bold")
                 return lbl
+
+            def _add(widget, pad):
+                # Like GTK 3's pack_start, which pads above and below
+                widget.set_margin_top(pad)
+                widget.set_margin_bottom(pad)
+                parent.append(widget)
         
             # Generic binders to consolidate callbacks
             def _bind_check(btn: Gtk.CheckButton, attr: str):
@@ -1733,12 +1749,13 @@ elif guitype=='gtk4.0':
                 combo.connect("changed", _on_change)
         
             # --- Formats to export ---
-            parent.append(_hdr("Formats to export"))
+            _add(_hdr("Formats to export"), 5)
             export_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            parent.append(export_row)
+            _add(export_row, 10)
         
             # left column: format checkboxes
             fmt_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            fmt_col.set_hexpand(True)
             export_row.append(fmt_col)
         
             self.pdf_check = Gtk.CheckButton(label="PDF")
@@ -1757,7 +1774,7 @@ elif guitype=='gtk4.0':
             # right column: DPI
             dpi_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             export_row.append(dpi_col)
-            dpi_col.append(Gtk.Label(label="Rasterization DPI", xalign=0.0))
+            dpi_col.append(Gtk.Label(label="Rasterization DPI"))
         
             dpi_adj = Gtk.Adjustment(
                 value=float(getattr(input_options, "dpi", 300)),
@@ -1768,17 +1785,18 @@ elif guitype=='gtk4.0':
             _bind_spin(self.dpi_spin, "dpi", as_int=True)
         
             # --- Embedded image handling ---
-            parent.append(_hdr("Embedded image handling"))
+            _add(_hdr("Embedded image handling"), 5)
             self.crop_check = Gtk.CheckButton(label="Crop and resample images?")
-            parent.append(self.crop_check)
+            _add(self.crop_check, 5)
             _bind_check(self.crop_check, "imagemode2")
         
             # --- Other options ---
-            parent.append(_hdr("Other options"))
+            _add(_hdr("Other options"), 5)
             other_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            parent.append(other_row)
+            _add(other_row, 10)
         
             left_other = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            left_other.set_hexpand(True)
             other_row.append(left_other)
         
             self.convert_text_check = Gtk.CheckButton(label="Convert text to paths")
@@ -1804,7 +1822,7 @@ elif guitype=='gtk4.0':
         
             right_other = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             other_row.append(right_other)
-            right_other.append(Gtk.Label(label="Extra margin (mm)", xalign=0.0))
+            right_other.append(Gtk.Label(label="Extra margin (mm)"))
         
             margin_adj = Gtk.Adjustment(
                 value=float(getattr(input_options, "margin", 0.0)),
@@ -1815,13 +1833,13 @@ elif guitype=='gtk4.0':
             _bind_spin(self.extra_margin_spin, "margin", as_int=False)
         
             # --- PDF options ---
-            parent.append(_hdr("PDF options"))
+            _add(_hdr("PDF options"), 5)
             self.omit_text_check = Gtk.CheckButton(label="Omit text in PDF and create LaTeX file")
-            parent.append(self.omit_text_check)
+            _add(self.omit_text_check, 5)
             _bind_check(self.omit_text_check, "latexpdf")
         
             # --- Finalizer options ---
-            parent.append(_hdr("Office document finalizer"))
+            _add(_hdr("Office document finalizer"), 0)
             self.finalizer_combo = Gtk.ComboBoxText()
             # IDs match stored int values for simple binding
             self.finalizer_combo.append("1", "Do not finalize")
@@ -1831,7 +1849,7 @@ elif guitype=='gtk4.0':
             self.finalizer_combo.append("5", "Convert to PDF using Microsoft Office")
             self.finalizer_combo.append("6", "Convert to PDF using LibreOffice")
             _bind_combo_active_id(self.finalizer_combo, "finalizermode", to_int=True)
-            parent.append(self.finalizer_combo)
+            _add(self.finalizer_combo, 1)
 
     app = AutoExporterApp(fc)
     fc.start()

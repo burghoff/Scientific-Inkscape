@@ -1350,6 +1350,8 @@ if guitype == "gtk":
             column_text = Gtk.TreeViewColumn("Name", renderer_text, text=0)
             self.treeview.append_column(column_text)
             renderer_text = Gtk.CellRendererText()
+            if GTK4:
+                renderer_text.set_property("ypad", 3)  # GTK 3's row height
             column_text = Gtk.TreeViewColumn("Location", renderer_text, text=1)
             self.treeview.append_column(column_text)
             self.scrolled_window_files = Gtk.ScrolledWindow()
@@ -1487,7 +1489,11 @@ if guitype == "gtk":
     # GTK 4 does not emit destroy while the window is still referenced
     win.connect("close-request" if GTK4 else "destroy", quit_and_close)
     if GTK4:
+        # Windows' own title bar, as with GTK 3. GTK reads the variable when the
+        # window is first shown; it is removed so Inkscape does not inherit it.
+        os.environ["GTK_CSD"] = "0"
         win.present()
+        del os.environ["GTK_CSD"]
     else:
         win.set_keep_above(True)
         win.show_all()
