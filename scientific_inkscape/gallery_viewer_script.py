@@ -57,7 +57,7 @@ import random
 import webbrowser, pathlib
 from urllib import parse
 import warnings
-import re
+import re, io
 from threading import Thread
 import zipfile
 import shutil
@@ -92,7 +92,7 @@ try:
         gi.require_version("Gtk", "3.0")
     except ValueError:  # Inkscape 1.5 has GTK 4 only
         gi.require_version("Gtk", "4.0")
-    from gi.repository import Gtk, GLib
+    from gi.repository import Gtk, GLib, Pango
 
     guitype = "gtk"
     GTK4 = Gtk.get_major_version() == 4
@@ -217,6 +217,34 @@ truepath_lock = threading.Lock();
 app = None
 app_lock = threading.Lock();
 app_started = None  # when the server was launched
+# The gallery should show what Inkscape shows, so SVGs are adjusted on their
+# way to the browser wherever the two are known to differ. A length without
+# a unit is invalid in CSS: Inkscape (and Chrome) take it as px, but Firefox
+# drops the declaration and falls back on an attribute or the default size.
+# One pattern per property, each starting with the property's name: a plain
+# text search for that is far faster than testing an alternation at every
+# byte of a file that is mostly embedded images.
+UNITLESS_LENGTHS = [
+    (prop, re.compile(rb"(" + prop + rb"\s*:\s*-?(?:\d+\.?\d*|\.\d+)(?:e-?\d+)?)\s*(?=[;\"'}])"))
+    for prop in (b"font-size", b"letter-spacing", b"word-spacing", b"baseline-shift", b"inline-size")
+]
+NAME_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def svg_for_browser(data):
+    """Adjust an SVG's bytes so that browsers draw it as Inkscape does"""
+    for prop, pattern in UNITLESS_LENGTHS:
+        if prop in data:
+            def add_px(match, data=data):
+                # Not the tail of a longer name, like -inkscape-font-size
+                start = match.start()
+                if start and data[start - 1] in NAME_BYTES:
+                    return match.group(0)
+                return match.group(1) + b"px"
+            data = pattern.sub(add_px, data)
+    return data
+
+
 def Make_App():
     warnings.simplefilter("ignore", DeprecationWarning)
     # prevent warning that process is open
@@ -255,7 +283,10 @@ def Make_App():
             elif isinstance(out, pathlib.Path):  # a file to send
                 headers["Content-Type"] = mimetypes.guess_type(out.name)[0] or "application/octet-stream"
                 headers["Cache-Control"] = "public, max-age=43200"
+                issvg = out.suffix.lower() == ".svg"
                 out = out.read_bytes()
+                if issvg:
+                    out = svg_for_browser(out)
             if isinstance(out, str):
                 out = out.encode("utf-8")
             headers["Content-Length"] = str(len(out))
@@ -806,6 +837,25 @@ class DisplayedFile():
             return self.name < other.name
         return self.name < other  # Fallback for comparing with strings
 
+# Embedded images are most of a typical file and take most of the time to
+# parse, but have no say in where its pages are
+EMBEDDED_DATA = re.compile(r"""(data:[^"')<,]*;base64,)[^"')<]*""")
+ROOT_TAG = re.compile(r"""<(?:svg:)?svg\b(?:[^>"']|"[^"]*"|'[^']*')*>""")
+
+
+def with_root_size(contents, svg):
+    """ An SVG's text with the width, height and viewBox of svg, a parsed
+    copy of it: all that differs between the pages of a document """
+    def resize(match):
+        tag = match.group(0)
+        for name in ("width", "height", "viewBox"):
+            tag = re.sub(r"""(?<![\w:.-])%s\s*=\s*("[^"]*"|'[^']*')""" % name, "", tag, count=1)
+        end = re.match(r"<[\w:]+", tag).end()
+        return (tag[:end] + ' width="%s" height="%s" viewBox="%s"'
+                % (svg.get("width"), svg.get("height"), svg.get("viewBox")) + tag[end:])
+    return ROOT_TAG.sub(resize, contents, count=1)
+
+
 wthread_no = 0
 wthread_lock = threading.Lock()
 class Processor(threading.Thread):
@@ -821,21 +871,36 @@ class Processor(threading.Thread):
         self.files = []
         self.header = self.fof
         self.cthreads = []  # conversion threads
+        self.rerun_lock = threading.Lock()
+        self.rerun_pending = False
         
         global wthread_no
         with wthread_lock:
             self.no = wthread_no
             wthread_no += 1
         
+    def rerun(self):
+        """Rebuild after a file change. The watcher calls this once per
+        changed file, each from its own timer thread, and rebuilds share
+        self.files: run one at a time, folding a burst into one more."""
+        self.rerun_pending = True
+        while self.rerun_pending and self.rerun_lock.acquire(blocking=False):
+            try:
+                self.rerun_pending = False
+                self.run_on_fof()
+            finally:
+                self.rerun_lock.release()
+
     def create_fcn(self,path):
         print(f"Created: {path}")
-        self.run_on_fof()
+        self.rerun()
     def mod_fcn(self,path):
         print(f"Modified: {path}")
-        self.run_on_fof()
+        self.rerun()
     def delete_fcn(self,path):
         print(f"Deleted: {path}")
-        # self.run_on_fof()
+        if self.isdir:  # a deleted document keeps its last gallery
+            self.rerun()
 
     def run_on_file(self, contents):
         # Unzip the ppt file to the temp directory, allowing for multiple
@@ -976,8 +1041,19 @@ class Processor(threading.Thread):
                     except OSError:
                         raise(f'Could not open {fn}')
                     if re.search(r"<\s*(inkscape:page|view|svg:view)\b[\s\S]*?>", contents):
-                        svg = dh.svg_from_file(fn)
-                        Exporter.add_viewbox_page(svg, False)  # a viewbox no page matches becomes page 0
+                        svg = inkex.load_svg(io.BytesIO(
+                            EMBEDDED_DATA.sub(r"\1", contents).encode(f.encoding))).getroot()
+                        if Exporter.add_viewbox_page(svg, False):  # a viewbox no page matches becomes page 0
+                            # ...unless nothing is drawn in it (control-point
+                            # boxes are an upper bound, so this never hides content)
+                            vbb = dh.bbox(svg.cdocsize.effvb)
+                            if not any(
+                                dh.bbox(bb).intersect(vbb)
+                                for eid, bb in dh.BB2(svg, roughpath=True).items()
+                                if dh.isdrawn(svg.getElementById(eid))
+                            ):
+                                svg.cdocsize.pgs[-1].delete()
+                                svg.cdocsize = None
                         pgs = svg.cdocsize.pgs
                         pnames = [pg.get("inkscape:label") or str(i + 1) for i, pg in enumerate(pgs)]  # as the Autoexporter names them
                         order = sorted(range(len(pgs)), key=lambda i: pnames[i] != "0")  # the viewbox page first
@@ -990,7 +1066,8 @@ class Processor(threading.Thread):
                                 svg.set_viewbox(vb)
                                 tnsvg = os.path.join(self.tndir, str(self.numtns) + ".svg")
                                 self.numtns += 1
-                                dh.overwrite_svg(svg, tnsvg)
+                                with open(tnsvg, "w", encoding=f.encoding, newline="") as tn:
+                                    tn.write(with_root_size(contents, svg))
                                 svg_pgs.append(tnsvg)
         
             # If thumbnails were created (multiple pages), update files and thumbnails lists
@@ -1008,8 +1085,10 @@ class Processor(threading.Thread):
     @staticmethod
     def get_svgs(dirin):
         svg_filenames = []
-        for file in os.listdir(dirin):
-            if should_display(file):
+        listing = os.listdir(dirin)
+        names = {file.lower() for file in listing}
+        for file in listing:
+            if should_display(file) and not plain_beside_original(file, names):
                 svg_filenames.append(DisplayedFile(os.path.join(dirin, file)))
         svg_filenames.sort()
         return svg_filenames
@@ -1101,6 +1180,18 @@ def should_display(file):
     """ Criteron for whether a file should be displayed in the gallery """
     valid_exts = ['svg','emf','wmf','png','gif','jpg','jpeg']
     return any(file.lower().endswith('.'+ext) for ext in valid_exts)
+
+
+def plain_beside_original(file, names):
+    """ Whether a file is an Autoexporter plain SVG (X_plain.svg, or
+    X_page_N_plain.svg for a page) whose source X.svg is among names, the
+    lowercased contents of its folder: the source is displayed instead """
+    plain = re.fullmatch(r"(.*)_plain(?: \(\d+\))?\.svg", file, re.IGNORECASE)
+    if not plain:
+        return False
+    parts = plain.group(1).lower().split("_page_")
+    return any("_page_".join(parts[:i]) + ".svg" in names
+               for i in range(1, len(parts) + 1))
 
 
 warnings.filterwarnings(
@@ -1274,6 +1365,18 @@ def process_selection(file, opened=True):
     processors.append(fp)
     fp.start()
 
+def remove_selection(file):
+    """Undo process_selection for one location"""
+    if os.path.isdir(file) and os.path.isfile(os.path.join(file, "Gallery.cfg")):
+        with open(os.path.join(file, "Gallery.cfg"), "r") as f:
+            for ln in f.readlines():
+                remove_selection(os.path.join(file, ln.strip()))
+        return
+    for fp in [fp for fp in processors if fp.fof == file]:
+        processors.remove(fp)
+        watcher.remove_watch(fp)
+    trigger_refresh()  # so the gallery page drops the removed group
+
 def quitnow():
     if app is not None and app.thread.is_alive():
         app.shutdown()  # stop serving
@@ -1352,8 +1455,27 @@ if guitype == "gtk":
             renderer_text = Gtk.CellRendererText()
             if GTK4:
                 renderer_text.set_property("ypad", 3)  # GTK 3's row height
+            # Shorten long paths so the remove button stays in view
+            renderer_text.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE)
             column_text = Gtk.TreeViewColumn("Location", renderer_text, text=1)
+            column_text.set_expand(True)
             self.treeview.append_column(column_text)
+            # A remove button for each row
+            renderer_remove = Gtk.CellRendererPixbuf()
+            renderer_remove.set_property("icon-name", "window-close-symbolic")
+            self.remove_column = Gtk.TreeViewColumn("", renderer_remove)
+            self.treeview.append_column(self.remove_column)
+            if GTK4:
+                # Capture phase: the tree's own click gestures claim the press
+                click = Gtk.GestureClick()
+                click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                click.connect("pressed", lambda g, n, x, y: self.remove_row_at(
+                    *self.treeview.convert_widget_to_bin_window_coords(int(x), int(y))))
+                self.treeview.add_controller(click)
+                self.remove_click = click
+            else:
+                self.treeview.connect("button-release-event", lambda w, ev:
+                                      self.remove_row_at(int(ev.x), int(ev.y)))
             self.scrolled_window_files = Gtk.ScrolledWindow()
             self.scrolled_window_files.set_policy(
                 Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC
@@ -1470,6 +1592,14 @@ if guitype == "gtk":
 
         def gallery_button_clicked(self, widget):
             webbrowser.open("http://localhost:{}".format(str(PORTNUMBER)))
+
+        def remove_row_at(self, x, y):
+            """Remove the row whose remove button is at (x, y), if any"""
+            hit = self.treeview.get_path_at_pos(x, y)
+            if hit and hit[1] is self.remove_column:
+                row = self.liststore.get_iter(hit[0])
+                remove_selection(os.path.join(self.liststore[row][1], self.liststore[row][0]))
+                self.liststore.remove(row)
 
         def clear_clicked(self, widget):
             for fp in reversed(processors):

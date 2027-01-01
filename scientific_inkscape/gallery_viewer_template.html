@@ -264,7 +264,7 @@
                     // conserved under downscaling, so thin-line figures
                     // diluted by the 32x32 probe still register in every
                     // browser's rasterizer.
-                    img.addEventListener('load', () => {
+                    const hasInk = () => {
                         try {
                             const c = document.createElement('canvas');
                             const w = c.width = 32, h = c.height = 32;
@@ -278,10 +278,16 @@
                                 // scaled by coverage (alpha)
                                 ink += d[i + 3] * (255 - darkest);
                             }
-                            if (ink < 255 * 24 * 0.01 * w * h) {
-                                img.classList.add('whiteimg');
-                            }
-                        } catch (e) {}  // e.g. tainted canvas; keep default look
+                            return ink >= 255 * 24 * 0.01 * w * h;
+                        } catch (e) { return true; }  // e.g. tainted canvas; keep default look
+                    };
+                    // An SVG reports itself loaded before the images embedded
+                    // in it have decoded, and measures as blank until they
+                    // have: so measure a little later, and once more for
+                    // slow ones, taking the backdrop away again if ink shows up.
+                    img.addEventListener('load', () => {
+                        [500, 2000].forEach(ms => setTimeout(
+                            () => img.classList.toggle('whiteimg', !hasInk()), ms));
                     });
 
                     const descDiv = document.createElement('div');

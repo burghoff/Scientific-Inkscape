@@ -796,7 +796,10 @@ class InkscapeShell:
     every call from the state a fresh launch would have. The export area is
     the subtle one. On 1.3 and later, whole-document exports need the page
     area, export-id exports need the drawing area (which any id export also
-    leaves behind), and both are switched explicitly. Before 1.3 the page
+    leaves behind), and both are switched explicitly. From 1.5 the drawing
+    area with an export-id means the whole drawing; an id export gets the
+    object's own area only when no area is set, and the one way back to that
+    is an export-area that does not parse, which is ignored. Before 1.3 the page
     area is sticky once set and the drawing area cannot undo it, while with
     neither ever sent every export already gets the right area, so there the
     area actions are simply omitted. Shells before 1.3 are closed by killing
@@ -890,12 +893,14 @@ class InkscapeShell:
     # the pool
     @classmethod
     def version(cls):
-        """(major, minor) of the binary; a development build falls back to
-        the inkex version"""
+        """(major, minor) of the binary; an unknown one falls back to the
+        inkex version"""
+        bver = inkscape_binary_version()
         try:
-            ver = inkex.vparse(inkscape_binary_version())
+            ver = inkex.vparse(bver)
         except (TypeError, ValueError):  # unknown or development build
-            ver = inkex.installed_ivp
+            dev = re.match(r"(\d+)\.(\d+)", bver or "")  # e.g. 1.5-dev
+            ver = [int(v) for v in dev.groups()] if dev else inkex.installed_ivp
         return tuple(ver[:2])
 
     @classmethod
@@ -934,7 +939,8 @@ class InkscapeShell:
             cmds.append("export-do")
         for i in range(nprefix, len(cmds)):
             if area and cmds[i].strip().startswith("export-id"):
-                cmds.insert(i, "export-area-drawing")
+                idarea = "export-area-drawing" if cls.version() < (1, 5) else "export-area:"
+                cmds.insert(i, idarea)
                 break
         return cmds + ["file-close"]
 
